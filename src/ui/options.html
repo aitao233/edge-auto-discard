@@ -1,0 +1,58 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <link rel="stylesheet" href="./options.css" />
+  <title>Auto Discard Settings</title>
+</head>
+<body>
+  <main>
+    <h1>Settings</h1>
+
+    <section class="card">
+      <label class="row">
+        <span>Enable auto-discard</span>
+        <input id="enabled" type="checkbox" />
+      </label>
+
+      <label class="row">
+        <span>Inactivity threshold (minutes)</span>
+        <input id="inactivityMinutes" type="number" min="1" max="1440" step="1" />
+      </label>
+
+      <label class="row">
+        <span>Semi-confirmation mode</span>
+        <input id="confirmBeforeDiscard" type="checkbox" />
+      </label>
+
+      <div class="hint">
+        Semi-confirmation queues tabs for manual discard in the popup (no forced prompts).
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Whitelist</h2>
+      <div class="hint">Whitelisted items are never discarded.</div>
+
+      <div class="wlAdd">
+        <select id="wlType">
+          <option value="host">Host</option>
+          <option value="url">Exact URL</option>
+        </select>
+        <input id="wlValue" type="text" placeholder="example.com or https://..." />
+        <button id="wlAddBtn" type="button">Add</button>
+      </div>
+
+      <ul id="whitelistList"></ul>
+    </section>
+
+    <section class="actions">
+      <button id="resetBtn" type="button">Reset to defaults</button>
+      <span id="status" class="hint"></span>
+    </section>
+  </main>
+
+  <script type="module" src="./options.js"></script>
+</body>
+</html>

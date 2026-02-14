@@ -1,0 +1,25 @@
+:root { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; }
+body { margin: 0; width: 360px; padding: 12px; box-sizing: border-box; }
+header { display: flex; align-items: center; justify-content: space-between; }
+h1 { font-size: 16px; margin: 0; }
+h2 { font-size: 14px; margin: 0 0 8px 0; }
+button { cursor: pointer; }
+.card { border: 1px solid #ddd; border-radius: 10px; padding: 10px; margin-top: 10px; }
+.row { display: flex; gap: 10px; align-items: center; }
+.label { font-size: 13px; }
+.hint { font-size: 12px; opacity: 0.75; }
+footer { margin-top: 10px; display: flex; justify-content: flex-end; }
+
+ul { list-style: none; padding: 0; margin: 0; }
+li { border-top: 1px solid #eee; padding: 8px 0; }
+.itemTitle { font-size: 12px; font-weight: 600; }
+.itemMeta { font-size: 12px; opacity: 0.8; margin: 2px 0 6px; }
+.itemActions { display: flex; gap: 8px; }
+
+/* tiny switch */
+.switch { position: relative; display: inline-block; width: 42px; height: 24px; }
+.switch input { display: none; }
+.slider { position: absolute; cursor: pointer; inset: 0; background: #ccc; transition: .2s; border-radius: 999px; }
+.slider:before { content: ""; position: absolute; height: 18px; width: 18px; left: 3px; top: 3px; background: white; transition: .2s; border-radius: 50%; }
+input:checked + .slider { background: #4caf50; }
+input:checked + .slider:before { transform: translateX(18px); }

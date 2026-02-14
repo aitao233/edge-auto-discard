@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "Auto Discard Inactive Tabs",
+  "version": "1.0.0",
+  "description": "Automatically discards inactive tabs based on inactivity heuristics (no system memory access).",
+  "action": {
+    "default_title": "Auto Discard",
+    "default_popup": "src/ui/popup.html"
+  },
+  "options_page": "src/ui/options.html",
+  "background": {
+    "service_worker": "src/background/background.js",
+    "type": "module"
+  },
+  "permissions": [
+    "tabs",
+    "storage",
+    "alarms"
+  ],
+  "host_permissions": [
+    "<all_urls>"
+  ]
+}
