@@ -123,10 +123,12 @@ async function init() {
 
 init();
 
-// ===== Logs viewer (drop-in, minimal coupling) =====
+// ===== Logs + Trace viewer (drop-in, minimal coupling) =====
 const LOG_KEY = "logs";
+const TRACE_KEY = "trace";
 
 const MAX_VISIBLE_LOGS = 200;
+const TRACE_VISIBLE = 50;
 const UI_DEBOUNCE_MS = 300;
 
 const SUMMARY_TYPES = [
@@ -146,10 +148,13 @@ const refreshBtn = document.getElementById("refreshBtn");
 const exportBtn = document.getElementById("exportBtn");
 const clearBtn = document.getElementById("clearBtn");
 const logLevelEl = document.getElementById("logLevel");
+const emaEl = document.getElementById("emaMistake");
+const resetLearningBtn = document.getElementById("resetLearningBtn");
 
 let renderedCount = 0;
 let lastRenderedTs = 0;
 let refreshTimer = null;
+let traceRefreshTimer = null;
 
 function debounce(fn, ms) {
   return (...args) => {
@@ -306,13 +311,51 @@ function applyLogs(nextLogs) {
 }
 
 async function refreshLogsFromStorage() {
-  const data = await chrome.storage.local.get([LOG_KEY, SETTINGS_KEY]);
+  const data = await chrome.storage.local.get([LOG_KEY, TRACE_KEY, SETTINGS_KEY]);
   applyLogs(data[LOG_KEY] || []);
+  renderTrace(data[TRACE_KEY] || []);
 
   if (logLevelEl) {
     const lv = data?.[SETTINGS_KEY]?.logLevel || "info";
     logLevelEl.value = (lv === "info" || lv === "warn" || lv === "error") ? lv : "info";
   }
+
+  if (emaEl) {
+    const ema = data?.[SETTINGS_KEY]?.telemetry?.emaMistake;
+    emaEl.textContent = (typeof ema === "number") ? String(ema) : "-";
+  }
+}
+
+// Render trace list (bounded recent)
+const traceEl = document.getElementById("trace");
+
+function renderTrace(traces) {
+  if (!traceEl) return;
+  const recent = Array.isArray(traces) ? traces.slice(-TRACE_VISIBLE).reverse() : [];
+  traceEl.textContent = "";
+
+  const frag = document.createDocumentFragment();
+  for (const t of recent) {
+    const row = document.createElement("div");
+    row.className = "log"; // 复用你现有 log 样式
+
+    const header = document.createElement("div");
+    header.className = "t";
+    header.textContent = `${new Date(t.ts || Date.now()).toLocaleString()}  tabId=${t.tabId}  ${t.host || ""}`;
+
+    const body = document.createElement("div");
+    body.className = "m";
+    body.textContent =
+      `S=${t.S} enter=${t.enter} ev=${t.evidenceTotal} ` +
+      `budget=${Math.floor((t.budgetRemaining || 0)/1000)}s ` +
+      `cooldown=${Math.floor((t.cooldownRemaining || 0)/1000)}s ` +
+      `action=${t.action}${t.actionReason ? `(${t.actionReason})` : ""}`;
+
+    row.appendChild(header);
+    row.appendChild(body);
+    frag.appendChild(row);
+  }
+  traceEl.appendChild(frag);
 }
 
 async function exportLogs() {
@@ -348,6 +391,12 @@ chrome.storage.onChanged.addListener((changes, area) => {
   if (changes[LOG_KEY]) {
     debouncedApply(changes[LOG_KEY].newValue || []);
   }
+
+  if (changes[TRACE_KEY]) {
+    const next = changes[TRACE_KEY].newValue || [];
+    if (traceRefreshTimer) clearTimeout(traceRefreshTimer);
+    traceRefreshTimer = setTimeout(() => renderTrace(next), UI_DEBOUNCE_MS);
+  }
 });
 
 // Wire up (if these elements exist)
@@ -355,6 +404,18 @@ refreshBtn?.addEventListener("click", refreshLogsFromStorage);
 exportBtn?.addEventListener("click", exportLogs);
 clearBtn?.addEventListener("click", clearLogs);
 logLevelEl?.addEventListener("change", onLogLevelChange);
+
+resetLearningBtn?.addEventListener("click", async () => {
+  const data = await chrome.storage.local.get([SETTINGS_KEY]);
+  const s = data[SETTINGS_KEY] || {};
+  await chrome.storage.local.set({
+    [SETTINGS_KEY]: {
+      ...s,
+      telemetry: { ...(s.telemetry || {}), emaMistake: 0.02, lastUpdatedAt: Date.now() }
+    }
+  });
+  await refreshLogsFromStorage();
+});
 
 // Initial load
 refreshLogsFromStorage().catch(() => {});

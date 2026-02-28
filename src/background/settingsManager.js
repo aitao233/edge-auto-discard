@@ -9,7 +9,13 @@ export const DEFAULT_SETTINGS = Object.freeze({
   inactivityMinutes: 30,
   confirmBeforeDiscard: false, // "semi-confirmation" mode
   logLevel: "info", // ✅ 新增：日志级别（schema 固化，防止"丢失"）
-  whitelist: [] // entries: { type: "host"|"url", value: string }
+  whitelist: [], // entries: { type: "host"|"url", value: string }
+
+  // Telemetry learning state (EMA of recent mistakes)
+  telemetry: {
+    emaMistake: 0.02,
+    lastUpdatedAt: 0
+  }
 });
 
 export async function getSettings() {

@@ -3,8 +3,14 @@
 // when "confirmBeforeDiscard" is enabled.
 
 import { getSettings } from "./settingsManager.js";
-import { getLastActiveMs, getLastActivatedMs } from "./tabTracker.js";
+import { getLastActivatedMs } from "./tabTracker.js";
 import { logger } from "./logger.js";
+import { ENGINE } from "../engine/config.js";
+import { upsertSignals, engineParamsFromSettings } from "../engine/store.js";
+import { evaluateTab } from "../engine/decision_controller.js";
+import { discardTab } from "../engine/action.js";
+import { pushTrace, flush as flushTrace, shouldWriteTrace } from "../engine/trace_log.js";
+import { buildSignalsFromTab } from "./tabTracker.js";
 
 const PENDING_KEY = "pendingDiscards";
 // shape: { [tabId: string]: { reason: string, queuedAtMs: number } }
@@ -101,92 +107,100 @@ export async function runDiscardSweep() {
   const settings = await getSettings();
   if (!settings.enabled) return;
 
-  const thresholdMs = Math.max(1, settings.inactivityMinutes) * 60_000;
+  const now = Date.now();
+  const params = engineParamsFromSettings(settings);
 
   const tabs = await chrome.tabs.query({});
-  const now = Date.now();
+  // 分片处理：每次最多处理 30 个（符合你 Step9.2）
+  const chunk = tabs.slice(0, 30);
 
-  logger.info("POLICY_RUN", "Sweep started", {
-    thresholdMin: settings.inactivityMinutes,
-    confirm: !!settings.confirmBeforeDiscard
-  });
+  let attempts = 0, oks = 0, fails = 0;
+  let skipWhitelist = 0, skipAudible = 0, skipCooldown = 0;
+  let hardBlocked = 0, traceWrites = 0;
 
-  const pending = await loadPending();
-  let pendingChanged = false;
+  for (const tab of chunk) {
+    if (!tab || typeof tab.id !== "number") continue;
 
-  for (const tab of tabs) {
-    if (!isDiscardableTab(tab)) continue;
-
-    // 1) Audible guard: do not discard tabs that are currently producing sound.
-    if (tab.audible) {
-      // the warn level is sufficient; the UI will show it if the option pane
-      // is open.
-      logger.warn("SKIP_AUDIBLE", "Skipped audible tab", { tabId: tab.id });
-      continue;
-    }
-
-    // 2) Cooldown guard: avoid thrashing recently activated tabs.
-    const lastAct = getLastActivatedMs(tab.id);
-    if (lastAct && (Date.now() - lastAct) < COOLDOWN_MS) {
-      logger.warn("SKIP_COOLDOWN", "Skipped due to cooldown", {
-        tabId: tab.id,
-        sinceSec: Math.floor((Date.now() - lastAct) / 1000)
-      });
-      continue;
-    }
-
-    if (tab.discarded) continue; // already discarded
+    // whitelist still applies (hard guard outside engine, low debt)
     if (isWhitelisted(tab, settings.whitelist)) {
-      logger.warn("SKIP_WHITELIST", "Skipped whitelisted tab", {
-        tabId: tab.id,
-        host: normalizeHost(tab.url) || ""
-      });
+      skipWhitelist++;
+      logger.warn("SKIP_WHITELIST", "Skipped whitelisted tab", { tabId: tab.id, host: (()=>{try{return new URL(tab.url).host}catch{return ""}})() });
       continue;
     }
 
-    const lastActiveMs = await getLastActiveMs(tab.id);
-    // If we have no record, be conservative: treat "now" as last active.
-    const effectiveLastActive = lastActiveMs ?? now;
+    const sig = buildSignalsFromTab(tab, now, ENGINE.cooldownMs);
+    if (!sig) continue;
+    upsertSignals(sig);
 
-    const inactiveFor = now - effectiveLastActive;
-    if (inactiveFor < thresholdMs) continue;
+    const { decision, trace } = evaluateTab(sig, now, params);
 
-    logger.info("DISCARD_ATTEMPT", "Attempt discard", {
-      tabId: tab.id,
-      host: normalizeHost(tab.url) || "",
-      inactiveMin: Math.floor(inactiveFor / 60_000)
-    });
+    // Trace: only write when high S / action / hard block (bounded, low IO)
+    if (shouldWriteTrace(trace, params)) {
+      pushTrace(trace);
+      traceWrites++;
+    }
 
-    if (settings.confirmBeforeDiscard) {
-      // Semi-confirmation mode: queue for user approval in popup.
-      const key = String(tab.id);
-      if (!pending[key]) {
-        pending[key] = {
-          reason: `Inactive for ~${Math.round(inactiveFor / 60_000)} min`,
-          queuedAtMs: now
-        };
-        pendingChanged = true;
+    // Hard blocks (pinned, audible, keepAlive, systemUrl) are reported here.
+    if (trace.hardBlocked) {
+      hardBlocked++;
+      const names = new Set((trace.evidenceItems || []).map(x => x?.name));
+      if (names.has("audible")) {
+        skipAudible++;
+        logger.warn("SKIP_AUDIBLE", "Skipped audible tab", { tabId: tab.id, host: trace.host });
       }
-    } else {
-      // Auto discard
+      // Don't attempt action on hard-blocked tabs.
+      continue;
+    }
+
+    // Cooldown guard: avoid thrashing recently-acted tabs.
+    if (trace.cooldownRemaining > 0) {
+      skipCooldown++;
+      logger.warn("SKIP_COOLDOWN", "Skipped due to cooldown", { tabId: tab.id, cooldownRemaining: trace.cooldownRemaining });
+      continue;
+    }
+
+    if (trace.action === "DISCARD") {
+      attempts++;
+      logger.info("DISCARD_ATTEMPT", "Attempt discard", { tabId: tab.id, host: trace.host, S: trace.S });
+
       try {
-        await chrome.tabs.discard(tab.id);
-        logger.info("DISCARD_OK", "Discarded tab", { tabId: tab.id });
+        await discardTab(tab.id);
+        decision.lastActionAt = now; // keep cooldown consistent
+        oks++;
+        logger.info("DISCARD_OK", "Discarded tab", { tabId: tab.id, host: trace.host });
       } catch (e) {
-        logger.error("DISCARD_FAIL", "Discard failed", {
-          tabId: tab.id,
-          err: String(e?.message || e)
-        });
+        fails++;
+        logger.error("DISCARD_FAIL", "Discard failed", { tabId: tab.id, err: String(e?.message || e) });
       }
     }
   }
 
-  if (pendingChanged) {
-    await savePending(pending);
+  // Only write POLICY_RUN when something interesting happened.
+  // This keeps logs focused (skips/errors/actions) and avoids log spam.
+  const hasInteresting =
+    attempts > 0 ||
+    oks > 0 ||
+    fails > 0 ||
+    skipWhitelist > 0 ||
+    (typeof skipAudible === "number" && skipAudible > 0) ||
+    (typeof skipCooldown === "number" && skipCooldown > 0) ||
+    (typeof hardBlocked === "number" && hardBlocked > 0);
+
+  if (hasInteresting) {
+    logger.info("POLICY_RUN", "Sweep summary", {
+      attempts,
+      ok: oks,
+      fail: fails,
+      skipWhitelist,
+      skipAudible: skipAudible ?? 0,
+      skipCooldown: skipCooldown ?? 0,
+      hardBlocked: hardBlocked ?? 0,
+      // optional: how many traces were written this sweep
+      traceWrites: traceWrites ?? 0,
+    });
   }
 
-  await updateBadgeCount();
-
-  logger.info("POLICY_RUN", "Sweep finished");
-  await logger.flush(); // ✅ 每分钟最多一次，成本很低，但可靠性极高
+  // Important for MV3: force flush trace + logs so they persist before SW sleeps.
+  await flushTrace();
+  await logger.flush?.(); // if your logger exposes flush()
 }

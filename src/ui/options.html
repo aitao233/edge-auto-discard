@@ -31,6 +31,12 @@
       </div>
     </section>
 
+    <!-- Trace Panel (recent traces) -->
+    <section class="card">
+      <h2>Trace（最近 50 条）</h2>
+      <div id="trace"></div>
+    </section>
+
     <section class="card">
       <h2>Whitelist</h2>
       <div class="hint">Whitelisted items are never discarded.</div>
@@ -66,6 +72,11 @@
           <button id="exportBtn" type="button">导出</button>
           <button id="clearBtn" type="button">清空</button>
         </div>
+      </div>
+
+      <div class="row">
+        <div>emaMistake: <span id="emaMistake">-</span></div>
+        <button id="resetLearningBtn" type="button">Reset Learning</button>
       </div>
 
       <div id="summary" class="summary"></div>
