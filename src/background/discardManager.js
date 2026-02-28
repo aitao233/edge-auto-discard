@@ -4,6 +4,7 @@
 
 import { getSettings } from "./settingsManager.js";
 import { getLastActiveMs } from "./tabTracker.js";
+import { logger } from "./logger.js";
 
 const PENDING_KEY = "pendingDiscards";
 // shape: { [tabId: string]: { reason: string, queuedAtMs: number } }
@@ -100,13 +101,24 @@ export async function runDiscardSweep() {
   const tabs = await chrome.tabs.query({});
   const now = Date.now();
 
+  logger.info("POLICY_RUN", "Sweep started", {
+    thresholdMin: settings.inactivityMinutes,
+    confirm: !!settings.confirmBeforeDiscard
+  });
+
   const pending = await loadPending();
   let pendingChanged = false;
 
   for (const tab of tabs) {
     if (!isDiscardableTab(tab)) continue;
     if (tab.discarded) continue; // already discarded
-    if (isWhitelisted(tab, settings.whitelist)) continue;
+    if (isWhitelisted(tab, settings.whitelist)) {
+      logger.warn("SKIP_WHITELIST", "Skipped whitelisted tab", {
+        tabId: tab.id,
+        host: normalizeHost(tab.url) || ""
+      });
+      continue;
+    }
 
     const lastActiveMs = await getLastActiveMs(tab.id);
     // If we have no record, be conservative: treat "now" as last active.
@@ -114,6 +126,12 @@ export async function runDiscardSweep() {
 
     const inactiveFor = now - effectiveLastActive;
     if (inactiveFor < thresholdMs) continue;
+
+    logger.info("DISCARD_ATTEMPT", "Attempt discard", {
+      tabId: tab.id,
+      host: normalizeHost(tab.url) || "",
+      inactiveMin: Math.floor(inactiveFor / 60_000)
+    });
 
     if (settings.confirmBeforeDiscard) {
       // Semi-confirmation mode: queue for user approval in popup.
@@ -129,8 +147,12 @@ export async function runDiscardSweep() {
       // Auto discard
       try {
         await chrome.tabs.discard(tab.id);
-      } catch {
-        // Ignore individual failures (tab may have closed, etc.)
+        logger.info("DISCARD_OK", "Discarded tab", { tabId: tab.id });
+      } catch (e) {
+        logger.error("DISCARD_FAIL", "Discard failed", {
+          tabId: tab.id,
+          err: String(e?.message || e)
+        });
       }
     }
   }
@@ -140,4 +162,7 @@ export async function runDiscardSweep() {
   }
 
   await updateBadgeCount();
+
+  logger.info("POLICY_RUN", "Sweep finished");
+  await logger.flush(); // ✅ 每分钟最多一次，成本很低，但可靠性极高
 }

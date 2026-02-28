@@ -3,6 +3,7 @@ const DEFAULT_SETTINGS = {
   enabled: true,
   inactivityMinutes: 30,
   confirmBeforeDiscard: false,
+  logLevel: "info",
   whitelist: []
 };
 
@@ -121,3 +122,237 @@ async function init() {
 }
 
 init();
+
+// ===== Logs viewer (drop-in, minimal coupling) =====
+const LOG_KEY = "logs";
+
+const MAX_VISIBLE_LOGS = 200;
+const UI_DEBOUNCE_MS = 300;
+
+const SUMMARY_TYPES = [
+  "POLICY_RUN",
+  "DISCARD_ATTEMPT",
+  "DISCARD_OK",
+  "DISCARD_FAIL",
+  "SKIP_WHITELIST",
+  "BOOT"
+];
+
+const summaryEl = document.getElementById("summary");
+const logsEl = document.getElementById("logs");
+const refreshBtn = document.getElementById("refreshBtn");
+const exportBtn = document.getElementById("exportBtn");
+const clearBtn = document.getElementById("clearBtn");
+const logLevelEl = document.getElementById("logLevel");
+
+let renderedCount = 0;
+let lastRenderedTs = 0;
+let refreshTimer = null;
+
+function debounce(fn, ms) {
+  return (...args) => {
+    if (refreshTimer) clearTimeout(refreshTimer);
+    refreshTimer = setTimeout(() => fn(...args), ms);
+  };
+}
+
+function aggregateSummaryLast24h(logs) {
+  const now = Date.now();
+  const dayAgo = now - 24 * 60 * 60 * 1000;
+
+  const counts = Object.fromEntries(SUMMARY_TYPES.map(t => [t, 0]));
+
+  // single-pass over full log array; predictable cost (<=2000 due to ring buffer)
+  for (let i = 0; i < logs.length; i++) {
+    const l = logs[i];
+    const ts = l?.ts || 0;
+    if (ts < dayAgo) continue;
+    const type = l?.type;
+    if (type && (type in counts)) counts[type]++;
+  }
+
+  return counts;
+}
+
+function renderSummary(logs) {
+  if (!summaryEl) return;
+  const counts = aggregateSummaryLast24h(logs);
+
+  summaryEl.textContent = "";
+  const frag = document.createDocumentFragment();
+
+  for (const k of SUMMARY_TYPES) {
+    const kpi = document.createElement("div");
+    kpi.className = "kpi";
+
+    const v = document.createElement("div");
+    v.className = "v";
+    v.textContent = String(counts[k]);
+
+    const kk = document.createElement("div");
+    kk.className = "k";
+    kk.textContent = k;
+
+    kpi.appendChild(v);
+    kpi.appendChild(kk);
+    frag.appendChild(kpi);
+  }
+
+  summaryEl.appendChild(frag);
+}
+
+function formatTs(ts) {
+  // Only called for visible rows (<=200)
+  return new Date(ts || Date.now()).toLocaleString();
+}
+
+function renderLogRow(l) {
+  const row = document.createElement("div");
+  row.className = "log";
+
+  const header = document.createElement("div");
+  header.className = "t";
+
+  const time = document.createElement("span");
+  time.textContent = formatTs(l.ts);
+
+  const badge = document.createElement("span");
+  const level = l.level || "info";
+  badge.className = level === "error" ? "bad" : (level === "warn" ? "warn" : "good");
+  badge.textContent = `${level}:${l.type || ""}`;
+
+  header.appendChild(time);
+  header.appendChild(document.createTextNode(" "));
+  header.appendChild(badge);
+
+  const msg = document.createElement("div");
+  msg.className = "m";
+
+  const msgText = document.createElement("span");
+  msgText.textContent = l.msg || "";
+  msg.appendChild(msgText);
+
+  if (l.meta && typeof l.meta === "object") {
+    const metaSpan = document.createElement("span");
+    metaSpan.className = "meta";
+    let metaStr = "";
+    try {
+      metaStr = JSON.stringify(l.meta);
+      if (metaStr.length > 400) metaStr = metaStr.slice(0, 400) + "…";
+    } catch {
+      metaStr = "[meta]";
+    }
+    metaSpan.textContent = metaStr;
+    msg.appendChild(metaSpan);
+  }
+
+  row.appendChild(header);
+  row.appendChild(msg);
+  return row;
+}
+
+function clearRenderedList() {
+  if (!logsEl) return;
+  logsEl.textContent = "";
+  renderedCount = 0;
+  lastRenderedTs = 0;
+}
+
+function appendVisibleRows(visibleLogs) {
+  if (!logsEl) return;
+  const frag = document.createDocumentFragment();
+  for (const l of visibleLogs) frag.appendChild(renderLogRow(l));
+  logsEl.appendChild(frag);
+
+  while (logsEl.childNodes.length > MAX_VISIBLE_LOGS) {
+    logsEl.removeChild(logsEl.firstChild);
+  }
+}
+
+function applyLogs(nextLogs) {
+  const logs = Array.isArray(nextLogs) ? nextLogs : [];
+
+  renderSummary(logs);
+
+  const visible = logs.slice(-MAX_VISIBLE_LOGS);
+
+  // Incremental: if only new tail entries, append them.
+  if (renderedCount > 0 && visible.length >= renderedCount) {
+    const prevTailTs = lastRenderedTs;
+    let start = 0;
+    for (; start < visible.length; start++) {
+      const ts = visible[start]?.ts || 0;
+      if (ts > prevTailTs) break;
+    }
+
+    if (start < visible.length) {
+      appendVisibleRows(visible.slice(start));
+      renderedCount = Math.min(MAX_VISIBLE_LOGS, logsEl.childNodes.length);
+      lastRenderedTs = (visible[visible.length - 1]?.ts || lastRenderedTs);
+      return;
+    }
+
+    // No new entries.
+    return;
+  }
+
+  // Bounded full render (<=200 rows)
+  clearRenderedList();
+  appendVisibleRows(visible);
+  renderedCount = Math.min(MAX_VISIBLE_LOGS, visible.length);
+  lastRenderedTs = (visible[visible.length - 1]?.ts || 0);
+}
+
+async function refreshLogsFromStorage() {
+  const data = await chrome.storage.local.get([LOG_KEY, SETTINGS_KEY]);
+  applyLogs(data[LOG_KEY] || []);
+
+  if (logLevelEl) {
+    const lv = data?.[SETTINGS_KEY]?.logLevel || "info";
+    logLevelEl.value = (lv === "info" || lv === "warn" || lv === "error") ? lv : "info";
+  }
+}
+
+async function exportLogs() {
+  const data = await chrome.storage.local.get([LOG_KEY]);
+  const logs = data[LOG_KEY] || [];
+  const payload = logs.slice(-200);
+  await navigator.clipboard.writeText(JSON.stringify(payload, null, 2));
+  alert("Copied last 200 logs to clipboard.");
+}
+
+async function clearLogs() {
+  await chrome.storage.local.set({ [LOG_KEY]: [] });
+  applyLogs([]);
+}
+
+async function onLogLevelChange() {
+  if (!logLevelEl) return;
+  const lv = logLevelEl.value;
+  if (lv !== "info" && lv !== "warn" && lv !== "error") return;
+
+  const data = await chrome.storage.local.get([SETTINGS_KEY]);
+  const current = data[SETTINGS_KEY] || {};
+  // Merge write: prevents clobbering enabled/inactivity/whitelist fields.
+  await chrome.storage.local.set({ [SETTINGS_KEY]: { ...current, logLevel: lv } });
+}
+
+// Debounced UI update on logs changes.
+const debouncedApply = debounce((logs) => applyLogs(logs), UI_DEBOUNCE_MS);
+
+chrome.storage.onChanged.addListener((changes, area) => {
+  if (area !== "local") return;
+
+  if (changes[LOG_KEY]) {
+    debouncedApply(changes[LOG_KEY].newValue || []);
+  }
+});
+
+// Wire up (if these elements exist)
+refreshBtn?.addEventListener("click", refreshLogsFromStorage);
+exportBtn?.addEventListener("click", exportLogs);
+clearBtn?.addEventListener("click", clearLogs);
+logLevelEl?.addEventListener("change", onLogLevelChange);
+
+// Initial load
+refreshLogsFromStorage().catch(() => {});

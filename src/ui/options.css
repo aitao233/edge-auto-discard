@@ -11,3 +11,75 @@ h2 { font-size: 14px; margin: 0 0 8px; }
 ul { list-style: none; padding: 0; margin: 0; }
 li { display: flex; align-items: center; justify-content: space-between; gap: 8px; border-top: 1px solid #eee; padding: 8px 0; }
 .actions { display: flex; align-items: center; gap: 12px; }
+
+/* Logs panel styles */
+.summary { 
+  display: grid; 
+  grid-template-columns: repeat(auto-fit, minmax(80px, 1fr)); 
+  gap: 8px; 
+  margin: 12px 0;
+}
+.kpi { 
+  border: 1px solid #ddd; 
+  border-radius: 8px; 
+  padding: 8px; 
+  text-align: center;
+}
+.kpi .v { 
+  font-size: 18px; 
+  font-weight: bold; 
+}
+.kpi .k { 
+  font-size: 11px; 
+  opacity: 0.7; 
+  margin-top: 4px;
+}
+.logs { 
+  border: 1px solid #eee; 
+  border-radius: 8px; 
+  max-height: 400px; 
+  overflow-y: auto; 
+  background: #fafafa;
+}
+.log { 
+  border-bottom: 1px solid #eee; 
+  padding: 8px; 
+  font-size: 12px;
+}
+.log .t { 
+  display: flex; 
+  gap: 8px; 
+  margin-bottom: 4px;
+}
+.log .t span:first-child { 
+  opacity: 0.7; 
+}
+.log .t span:last-child { 
+  padding: 2px 6px; 
+  border-radius: 3px; 
+  font-size: 10px; 
+  font-weight: bold;
+}
+.good { 
+  background: #e8f5e9; 
+  color: #2e7d32; 
+}
+.warn { 
+  background: #fff3e0; 
+  color: #f57c00; 
+}
+.bad { 
+  background: #ffebee; 
+  color: #c62828; 
+}
+.log .m { 
+  padding-left: 4px;
+}
+.log .meta { 
+  display: block; 
+  font-family: monospace; 
+  font-size: 10px; 
+  opacity: 0.6; 
+  margin-top: 4px; 
+  word-break: break-all;
+}

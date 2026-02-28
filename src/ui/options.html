@@ -47,6 +47,31 @@
       <ul id="whitelistList"></ul>
     </section>
 
+    <!-- Logs Panel (append below your existing settings/whitelist UI) -->
+    <section class="card">
+      <h2>日志</h2>
+
+      <div class="row">
+        <label>
+          日志层：
+          <select id="logLevel">
+            <option value="info">信息</option>
+            <option value="warn">警告</option>
+            <option value="error">错误</option>
+          </select>
+        </label>
+
+        <div style="display:flex; gap:8px;">
+          <button id="refreshBtn" type="button">刷新</button>
+          <button id="exportBtn" type="button">导出</button>
+          <button id="clearBtn" type="button">清空</button>
+        </div>
+      </div>
+
+      <div id="summary" class="summary"></div>
+      <div id="logs" class="logs"></div>
+    </section>
+
     <section class="actions">
       <button id="resetBtn" type="button">Reset to defaults</button>
       <span id="status" class="hint"></span>

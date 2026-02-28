@@ -4,7 +4,8 @@
 // - An alarm runs a sweep periodically (MV3-friendly "event-based" timer)
 
 import { markActive, removeTab, pruneMissingTabs } from "./tabTracker.js";
-import { runDiscardSweep } from "./discardManager.js";
+import { runDiscardSweep, clearPending } from "./discardManager.js";
+import { logger } from "./logger.js";
 
 const ALARM_NAME = "discardSweep";
 const SWEEP_PERIOD_MINUTES = 1; 
@@ -23,10 +24,16 @@ async function ensureAlarm() {
 chrome.runtime.onInstalled.addListener(async () => {
   await ensureAlarm();
   await pruneMissingTabs();
+
+  logger.info("BOOT", "Extension installed/updated");
+  await logger.flush(); // ✅ 强制落盘，避免 SW 休眠丢失
 });
 
 chrome.runtime.onStartup.addListener(async () => {
   await ensureAlarm();
+
+  logger.info("BOOT", "Browser startup");
+  await logger.flush(); // ✅ 强制落盘，避免 SW 休眠丢失
 });
 
 // --- Activity tracking (heuristics) ---
@@ -50,6 +57,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
   await removeTab(tabId);
+  await clearPending(tabId); // ✅ 同时清理待丢弃列表中的该标签页
 });
 
 // Optional: treat focusing a window as activity on its active tab.
