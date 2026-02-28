@@ -6,6 +6,11 @@
 const ACTIVITY_KEY = "tabActivity"; 
 // shape: { [tabId: string]: { lastActiveMs: number } }
 
+// transient in-memory cache of the last time a tab was activated.
+// Used purely for the cooldown guard in discardWorker; survives only
+// for the lifetime of the service worker and is intentionally cheap.
+const lastActivatedAt = new Map(); // tabId -> ts
+
 async function loadActivityMap() {
   const data = await chrome.storage.local.get(ACTIVITY_KEY);
   return data[ACTIVITY_KEY] || {};
@@ -50,4 +55,24 @@ export async function pruneMissingTabs() {
     }
   }
   if (changed) await saveActivityMap(map);
+}
+
+// -------------------- activation tracking (for cooldown) ------------------
+// keep a small map of when tabs were last activated; synchronous access is
+// important for the discard sweep.
+chrome.tabs.onActivated.addListener(({ tabId }) => {
+  lastActivatedAt.set(tabId, Date.now());
+  // also update the persistent "last active" record so the two stay roughly
+  // in sync; this is not strictly required for cooldown but avoids weirdness
+  // where a tab is activated then immediately discarded because the storage
+  // value lagged.
+  markActive(tabId).catch(() => {});
+});
+
+chrome.tabs.onRemoved.addListener((tabId) => {
+  lastActivatedAt.delete(tabId);
+});
+
+export function getLastActivatedMs(tabId) {
+  return lastActivatedAt.get(tabId) ?? null;
 }

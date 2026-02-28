@@ -3,11 +3,16 @@
 // when "confirmBeforeDiscard" is enabled.
 
 import { getSettings } from "./settingsManager.js";
-import { getLastActiveMs } from "./tabTracker.js";
+import { getLastActiveMs, getLastActivatedMs } from "./tabTracker.js";
 import { logger } from "./logger.js";
 
 const PENDING_KEY = "pendingDiscards";
 // shape: { [tabId: string]: { reason: string, queuedAtMs: number } }
+
+// audible tabs and recently-activated tabs are exempted from automatic
+// discarding. cooldown is configurable below.
+const COOLDOWN_MINUTES = 5;
+const COOLDOWN_MS = COOLDOWN_MINUTES * 60_000;
 
 async function loadPending() {
   const data = await chrome.storage.local.get(PENDING_KEY);
@@ -111,6 +116,25 @@ export async function runDiscardSweep() {
 
   for (const tab of tabs) {
     if (!isDiscardableTab(tab)) continue;
+
+    // 1) Audible guard: do not discard tabs that are currently producing sound.
+    if (tab.audible) {
+      // the warn level is sufficient; the UI will show it if the option pane
+      // is open.
+      logger.warn("SKIP_AUDIBLE", "Skipped audible tab", { tabId: tab.id });
+      continue;
+    }
+
+    // 2) Cooldown guard: avoid thrashing recently activated tabs.
+    const lastAct = getLastActivatedMs(tab.id);
+    if (lastAct && (Date.now() - lastAct) < COOLDOWN_MS) {
+      logger.warn("SKIP_COOLDOWN", "Skipped due to cooldown", {
+        tabId: tab.id,
+        sinceSec: Math.floor((Date.now() - lastAct) / 1000)
+      });
+      continue;
+    }
+
     if (tab.discarded) continue; // already discarded
     if (isWhitelisted(tab, settings.whitelist)) {
       logger.warn("SKIP_WHITELIST", "Skipped whitelisted tab", {
