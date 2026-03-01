@@ -6,7 +6,10 @@ import { getSettings } from "./settingsManager.js";
 import { getLastActivatedMs } from "./tabTracker.js";
 import { logger } from "./logger.js";
 import { ENGINE } from "../engine/config.js";
-import { upsertSignals, engineParamsFromSettings } from "../engine/store.js";
+import { upsertSignals, engineParamsFromSettings, loadDecision, saveDecision } from "../engine/store.js";
+import { maybeTuneEnter } from "../engine/adaptive_controller.js";
+import { checkAndApplyCircuitBreaker } from "../engine/safety_controller.js";
+import { loadTelemetry, saveTelemetry } from "../engine/telemetry.js";
 import { evaluateTab } from "../engine/decision_controller.js";
 import { discardTab } from "../engine/action.js";
 import { pushTrace, flush as flushTrace, shouldWriteTrace } from "../engine/trace_log.js";
@@ -103,14 +106,84 @@ export async function discardNow(tabId) {
   }
 }
 
-export async function runDiscardSweep() {
+export async function runDiscardSweep(options = {}) {
+  const reason = options.reason || "UNKNOWN";
+  
+  // --- Heartbeat: record when sweep ran (for Options page status) ---
+  await chrome.storage.local.set({ lastPolicyRunAt: Date.now() });
+
   const settings = await getSettings();
   if (!settings.enabled) return;
 
   const now = Date.now();
   const params = engineParamsFromSettings(settings);
 
+  // derive baseEnter (settings override possible)
+  const baseEnter = typeof settings.baseEnter === "number" ? settings.baseEnter : ENGINE.baseEnter;
+
+  // ---------- adaptive tuning support (via telemetry) ----------
+  const telemetryData = await loadTelemetry();
+  let adaptiveState = telemetryData.adaptiveState || {};
+
+  // 1) safety first
+  const safetyRes = checkAndApplyCircuitBreaker(adaptiveState, now);
+  adaptiveState = safetyRes.adaptiveState;
+
+  if (safetyRes.tripped) {
+    pushTrace({
+      ts: now,
+      level: "warn",
+      type: "CIRCUIT_BREAK",
+      msg: "Adaptive frozen + rollback enterOffset=0",
+      meta: { emaMistake: adaptiveState.emaMistake, frozenUntil: adaptiveState.frozenUntil }
+    });
+  }
+
+  // 2) maybe tune
+  const adaptiveMode = settings.adaptiveMode || "OFF";
+  const tuneRes = maybeTuneEnter(adaptiveState, { ...settings, adaptiveMode, baseEnter }, now);
+  adaptiveState = tuneRes.adaptiveState;
+
+  if (tuneRes.tuned) {
+    pushTrace({
+      ts: now,
+      level: "info",
+      type: "TUNE_ENTER",
+      msg: "SAFE tune enterOffset",
+      meta: {
+        delta: tuneRes.delta,
+        emaMistake: adaptiveState.emaMistake,
+        enterOffset: adaptiveState.enterOffset,
+        effectiveEnter: tuneRes.effectiveEnter
+      }
+    });
+  }
+
+  if (safetyRes.tripped || tuneRes.tuned) {
+    // persist telemetry
+    await saveTelemetry({ ...telemetryData, adaptiveState });
+  }
+
+  const effectiveEnter = tuneRes.effectiveEnter;
+  params.enter = effectiveEnter;
+  // -------------------------------------------------------------
+
   const tabs = await chrome.tabs.query({});
+
+  // DEBUG: force discard one candidate during ALARM runs to verify API
+  if (reason === "ALARM") {
+    const victim = tabs.find(t => t?.id && !t.active && !t.pinned && !t.audible && typeof t.url === "string" && t.url.startsWith("http"));
+    if (victim) {
+      logger.warn("DEBUG_FORCE", "force discarding for sanity check", { tabId: victim.id, url: victim.url });
+      try {
+        await chrome.tabs.discard(victim.id);
+        logger.info("DEBUG_FORCE", "success force discard", { tabId: victim.id });
+      } catch (e) {
+        logger.error("DEBUG_FORCE", "force discard failed", { tabId: victim.id, error: String(e) });
+      }
+    }
+  }
+
   // 分片处理：每次最多处理 30 个（符合你 Step9.2）
   const chunk = tabs.slice(0, 30);
 
@@ -128,14 +201,30 @@ export async function runDiscardSweep() {
       continue;
     }
 
-    const sig = buildSignalsFromTab(tab, now, ENGINE.cooldownMs);
+    const sig = await buildSignalsFromTab(tab, now, ENGINE.cooldownMs);
     if (!sig) continue;
     upsertSignals(sig);
 
+    // ensure persistent decision state is loaded before evaluation
+    await loadDecision(tab.id);
     const { decision, trace } = evaluateTab(sig, now, params);
 
+    // persist updated decision so SW restarts don't reset S
+    await saveDecision(tab.id, decision);
+
+    // attach adaptive metadata to trace for debugging/visibility
+    trace.adaptive = {
+      effectiveEnter,
+      enterOffset: adaptiveState.enterOffset,
+      tuned: tuneRes.tuned,
+      frozenUntil: adaptiveState.frozenUntil,
+      tripped: safetyRes.tripped
+    };
+
     // Trace: only write when high S / action / hard block (bounded, low IO)
-    if (shouldWriteTrace(trace, params)) {
+    // For DISCARD actions, we'll re-trace after execution with actionResult
+    const shouldTraceBeforeAction = shouldWriteTrace(trace, params) && trace.action !== "DISCARD";
+    if (shouldTraceBeforeAction) {
       pushTrace(trace);
       traceWrites++;
     }
@@ -163,14 +252,22 @@ export async function runDiscardSweep() {
       attempts++;
       logger.info("DISCARD_ATTEMPT", "Attempt discard", { tabId: tab.id, host: trace.host, S: trace.S });
 
-      try {
-        await discardTab(tab.id);
-        decision.lastActionAt = now; // keep cooldown consistent
+      const res = await discardTab(tab);
+      
+      if (res.ok) {
         oks++;
+        trace.actionResult = "OK";
         logger.info("DISCARD_OK", "Discarded tab", { tabId: tab.id, host: trace.host });
-      } catch (e) {
+      } else {
         fails++;
-        logger.error("DISCARD_FAIL", "Discard failed", { tabId: tab.id, err: String(e?.message || e) });
+        trace.actionResult = `FAIL:${res.error}`;
+        logger.error("DISCARD_FAIL", "Discard failed", { tabId: tab.id, error: res.error });
+      }
+      
+      // Record trace with actionResult
+      if (shouldWriteTrace(trace, params)) {
+        pushTrace(trace);
+        traceWrites++;
       }
     }
   }
@@ -202,5 +299,5 @@ export async function runDiscardSweep() {
 
   // Important for MV3: force flush trace + logs so they persist before SW sleeps.
   await flushTrace();
-  await logger.flush?.(); // if your logger exposes flush()
+  await logger.flush().catch(() => {});
 }

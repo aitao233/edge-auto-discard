@@ -1,96 +1,192 @@
 // src/engine/telemetry.js
-// Step3: Mis-discard detection + EMA stats only (no tuning).
-//
-// Mis-discard ("mistake") definition:
-// - Tab was discarded by us
-// - Within mistakeWindowMs it becomes activated
-// - And user stays on it for > 3000ms
-//
-// We store only global EMA in settings.telemetry (small, stable).
-// Per-tab recent discard is kept in memory to avoid storage churn.
+// Owns global telemetry + adaptive state persistence.
+// Keep writes bounded: only write when values change meaningfully.
 
-import { getSettings, setSettings } from "../background/settingsManager.js";
+import { ENGINE_CONFIG } from "./config.js";
+import { traceLog } from "./trace_log.js";
 
-const SETTINGS_KEY = "settings";
+const TELEMETRY_KEY = "telemetry";
 
-// Step3 constants (match your spec)
-const mistakeWindowMs = 60_000;
-const stayMs = 3_000;
-const emaAlpha = 0.05;
-
-// In-memory: tabId -> discardedAt
-const recentDiscards = new Map();       // tabId -> ts
-const pendingActivation = new Map();    // tabId -> timerId
-
-function now() { return Date.now(); }
-
-export function noteDiscard(tabId, ts = now()) {
-  recentDiscards.set(tabId, ts);
-
-  // Keep map bounded (low tech debt): prune old entries opportunistically
-  const cutoff = ts - mistakeWindowMs * 2;
-  for (const [id, t] of recentDiscards) {
-    if (t < cutoff) recentDiscards.delete(id);
-  }
+export function getDefaultTelemetry() {
+  return {
+    pendingMistakes: {},
+    adaptiveState: {
+      emaMistake: ENGINE_CONFIG.adaptive.targetMistake,
+      enterOffset: 0,
+      frozenUntil: 0,
+      lastTuneAt: 0,
+      lastTripAt: 0,
+    },
+  };
 }
 
-async function updateEma(mistake01, ts = now()) {
-  const settings = await getSettings();
-  const tel = settings.telemetry || {};
+function clamp01(x) {
+  if (x < 0) return 0;
+  if (x > 1) return 1;
+  return x;
+}
 
-  const prev = (typeof tel.emaMistake === "number") ? tel.emaMistake : 0.02;
-  const next = prev * (1 - emaAlpha) + mistake01 * emaAlpha;
+export function updateMistakeEma(adaptiveState = {}, mistake01) {
+  const a = ENGINE_CONFIG.adaptive.emaAlpha;
+  const prev = typeof adaptiveState?.emaMistake === "number"
+    ? adaptiveState.emaMistake
+    : ENGINE_CONFIG.adaptive.targetMistake;
 
-  await setSettings({
-    telemetry: {
-      ...tel,
-      emaMistake: Number(next.toFixed(5)),
-      lastUpdatedAt: ts
-    }
+  const next = prev * (1 - a) + clamp01(mistake01) * a;
+  return { ...adaptiveState, emaMistake: next };
+}
+
+async function loadState() {
+  const data = await chrome.storage.local.get([TELEMETRY_KEY]);
+  const raw = data[TELEMETRY_KEY] || {};
+  const def = getDefaultTelemetry();
+  return {
+    ...def,
+    ...raw,
+    adaptiveState: { ...def.adaptiveState, ...(raw.adaptiveState || {}) },
+  };
+}
+
+async function saveState(state) {
+  await chrome.storage.local.set({ [TELEMETRY_KEY]: state });
+}
+
+export async function loadTelemetry() {
+  return await loadState();
+}
+
+export async function saveTelemetry(telemetry) {
+  await saveState(telemetry);
+}
+
+function nowMs() {
+  return Date.now();
+}
+
+// Existing mis-discard helpers kept and adapted to sync adaptiveState
+
+async function markDiscard(tabId, host) {
+  const state = await loadState();
+  const ts = nowMs();
+
+  cleanupPending(state, ts);
+
+  state.pendingMistakes[String(tabId)] = {
+    discardedAt: ts,
+    activatedAt: 0,
+    counted: false,
+    host: host || "",
+  };
+
+  await saveState(state);
+
+  traceLog.maybe({
+    ts,
+    tabId,
+    host,
+    kind: "DISCARD_MARK",
+    emaMistake: state.emaMistake,
   });
 }
 
-export function onTabActivated(tabId) {
-  const tDiscard = recentDiscards.get(tabId);
-  if (!tDiscard) return;
+async function onTabActivated(tabId) {
+  const state = await loadState();
+  const key = String(tabId);
+  const item = state.pendingMistakes[key];
+  if (!item || item.counted) return;
 
-  const ts = now();
-  if (ts - tDiscard > mistakeWindowMs) return;
-
-  // Start a "stay check": only count mistake if user stays > stayMs
-  if (pendingActivation.has(tabId)) {
-    clearTimeout(pendingActivation.get(tabId));
+  const ts = nowMs();
+  if (ts - item.discardedAt > ENGINE_CONFIG.adaptive.mistakeWindowMs) {
+    delete state.pendingMistakes[key];
+    await saveState(state);
+    return;
   }
 
-  const timerId = setTimeout(async () => {
-    pendingActivation.delete(tabId);
+  if (!item.activatedAt) {
+    item.activatedAt = ts;
+    await saveState(state);
 
-    // If the tab is still active after stayMs, count mistake = 1
-    // We check active tab in its window via chrome.tabs.get(tabId) best-effort:
-    try {
-      const tab = await chrome.tabs.get(tabId);
-      // If tab still exists and is active in some window => treat as user stayed
-      if (tab && tab.active) {
-        await updateEma(1, now());
-      } else {
-        await updateEma(0, now());
-      }
-    } catch {
-      // tab gone: not a mistake
-      await updateEma(0, now());
-    } finally {
-      // Remove discard marker to avoid double counting for same discard
-      recentDiscards.delete(tabId);
-    }
-  }, stayMs);
-
-  pendingActivation.set(tabId, timerId);
+    traceLog.maybe({
+      ts,
+      tabId,
+      host: item.host,
+      kind: "MISTAKE_ARM",
+      emaMistake: state.emaMistake,
+    });
+  }
 }
 
-export async function resetLearning() {
-  const settings = await getSettings();
-  const tel = settings.telemetry || {};
-  await setSettings({
-    telemetry: { ...tel, emaMistake: 0.02, lastUpdatedAt: now() }
+async function tryCountMistake(tabId) {
+  const state = await loadState();
+  const key = String(tabId);
+  const item = state.pendingMistakes[key];
+  if (!item || item.counted) return;
+
+  const ts = nowMs();
+  if (!item.activatedAt) return;
+
+  if (ts - item.discardedAt > ENGINE_CONFIG.adaptive.mistakeWindowMs) {
+    delete state.pendingMistakes[key];
+    await saveState(state);
+    return;
+  }
+
+  const activeDur = ts - item.activatedAt;
+  if (activeDur < ENGINE_CONFIG.adaptive.mistakeMinActiveMs) return;
+
+  item.counted = true;
+
+  const mistake = 1;
+  state.emaMistake = clamp01(
+    state.emaMistake * (1 - ENGINE_CONFIG.adaptive.emaAlpha) + mistake * ENGINE_CONFIG.adaptive.emaAlpha
+  );
+  state.adaptiveState = updateMistakeEma(state.adaptiveState, mistake);
+
+  delete state.pendingMistakes[key];
+
+  await saveState(state);
+
+  traceLog.maybe({
+    ts,
+    tabId,
+    host: item.host,
+    kind: "MISTAKE_COUNTED",
+    emaMistake: state.emaMistake,
+    meta: { activeDurMs: activeDur },
   });
 }
+
+function cleanupPending(state, ts) {
+  const win = ENGINE_CONFIG.adaptive.mistakeWindowMs;
+  const pm = state.pendingMistakes || {};
+  for (const [k, v] of Object.entries(pm)) {
+    const discardedAt = v?.discardedAt || 0;
+    if (!discardedAt || ts - discardedAt > win) delete pm[k];
+  }
+}
+
+async function getTelemetrySnapshot() {
+  const state = await loadState();
+  return { emaMistake: state.emaMistake, adaptiveState: state.adaptiveState };
+}
+
+async function resetTelemetry() {
+  const def = getDefaultTelemetry();
+  await saveState(def);
+  traceLog.maybe({
+    ts: nowMs(),
+    kind: "TELEMETRY_RESET",
+    emaMistake: def.emaMistake,
+  });
+}
+
+export const telemetry = Object.freeze({
+  markDiscard,
+  onTabActivated,
+  tryCountMistake,
+  loadTelemetry,
+  saveTelemetry,
+  getTelemetrySnapshot,
+  updateMistakeEma,
+  resetTelemetry,
+});

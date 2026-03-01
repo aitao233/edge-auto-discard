@@ -106,6 +106,9 @@ export function evaluateTab(sig, now, params) {
     exit: params.exit,
     evidenceTotal: Number(evidence.total.toFixed(4)),
     evidenceItems: evidence.items,
+    // include activity for debugging
+    lastActiveAt: sig.lastActiveAt || 0,
+    inactiveMinutes: sig.lastActiveAt ? Number(((now - sig.lastActiveAt) / 60000).toFixed(1)) : null,
     budgetRemaining: Math.max(0, d.pendingUntil - now),
     cooldownRemaining,
     action,

@@ -103,10 +103,10 @@ async function flush() {
   if (pending.length === 0) return;
 
   flushing = true;
-  try {
-    const batch = pending;
-    pending = [];
+  let batch = pending;
+  pending = [];
 
+  try {
     const data = await chrome.storage.local.get([LOG_KEY]);
     const existing = data[LOG_KEY] || [];
 
@@ -114,6 +114,9 @@ async function flush() {
     const trimmed = merged.length > MAX_LOGS ? merged.slice(-MAX_LOGS) : merged;
 
     await chrome.storage.local.set({ [LOG_KEY]: trimmed });
+  } catch (e) {
+    // If write fails, restore batch to pending to avoid losing logs
+    pending = batch.concat(pending);
   } finally {
     flushing = false;
   }

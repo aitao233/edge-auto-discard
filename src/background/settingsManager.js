@@ -10,6 +10,8 @@ export const DEFAULT_SETTINGS = Object.freeze({
   confirmBeforeDiscard: false, // "semi-confirmation" mode
   logLevel: "info", // ✅ 新增：日志级别（schema 固化，防止"丢失"）
   whitelist: [], // entries: { type: "host"|"url", value: string }
+  adaptiveMode: "OFF", // "OFF" | "SAFE" (Step4 adaptive tuning)
+  baseEnter: 0.8, // can be overridden by user if needed (falls back to config)
 
   // Telemetry learning state (EMA of recent mistakes)
   telemetry: {

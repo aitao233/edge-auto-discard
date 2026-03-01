@@ -1,10 +1,16 @@
+import { ENGINE_CONFIG } from "../engine/config.js";
+import { telemetry } from "../engine/telemetry.js";
+
 const SETTINGS_KEY = "settings";
+const TELEMETRY_KEY = "telemetry";
 const DEFAULT_SETTINGS = {
   enabled: true,
   inactivityMinutes: 30,
   confirmBeforeDiscard: false,
   logLevel: "info",
-  whitelist: []
+  whitelist: [],
+  adaptiveMode: "OFF",
+  baseEnter: 0.8
 };
 
 const enabledEl = document.getElementById("enabled");
@@ -16,6 +22,14 @@ const wlAddBtnEl = document.getElementById("wlAddBtn");
 const wlListEl = document.getElementById("whitelistList");
 const resetBtnEl = document.getElementById("resetBtn");
 const statusEl = document.getElementById("status");
+
+// adaptive UI elements
+const adaptiveEl = document.getElementById("adaptiveInfo");
+const adaptiveModeEl = document.getElementById("adaptiveMode");
+const enterEl = document.getElementById("effectiveEnter");
+
+// heartbeat UI element
+const lastPolicyRunAtEl = document.getElementById("lastPolicyRunAt");
 
 async function getSettings() {
   const data = await chrome.storage.local.get(SETTINGS_KEY);
@@ -63,6 +77,7 @@ async function init() {
   enabledEl.checked = !!settings.enabled;
   inactivityEl.value = String(settings.inactivityMinutes);
   confirmEl.checked = !!settings.confirmBeforeDiscard;
+  if (adaptiveModeEl) adaptiveModeEl.value = settings.adaptiveMode || "OFF";
 
   await renderWhitelist(settings);
 
@@ -82,6 +97,13 @@ async function init() {
     settings = await setSettings({ confirmBeforeDiscard: confirmEl.checked });
     setStatus("Saved");
   });
+
+  if (adaptiveModeEl) {
+    adaptiveModeEl.addEventListener("change", async () => {
+      settings = await setSettings({ adaptiveMode: adaptiveModeEl.value });
+      setStatus("Saved");
+    });
+  }
 
   wlAddBtnEl.addEventListener("click", async () => {
     const type = wlTypeEl.value;
@@ -310,8 +332,75 @@ function applyLogs(nextLogs) {
   lastRenderedTs = (visible[visible.length - 1]?.ts || 0);
 }
 
+async function refreshAdaptivePanel() {
+  const data = await chrome.storage.local.get([SETTINGS_KEY, TELEMETRY_KEY]);
+  const settings = data[SETTINGS_KEY] || {};
+  const telemetry = data[TELEMETRY_KEY] || {};
+  const st = telemetry.adaptiveState || {};
+
+  if (adaptiveModeEl) adaptiveModeEl.value = settings.adaptiveMode || "OFF";
+
+  if (emaEl) {
+    const ema = typeof telemetry.adaptiveState?.emaMistake === "number" ? telemetry.adaptiveState.emaMistake : null;
+    emaEl.textContent = ema == null ? "-" : ema.toFixed(4);
+  }
+
+  if (enterEl) {
+    const baseEnter = typeof settings.baseEnter === "number" ? settings.baseEnter : ENGINE_CONFIG.baseEnter;
+    const offset = typeof st.enterOffset === "number" ? st.enterOffset : 0;
+    const eff = Math.max(
+      ENGINE_CONFIG.adaptive.enterClamp[0],
+      Math.min(ENGINE_CONFIG.adaptive.enterClamp[1], baseEnter + offset)
+    );
+    enterEl.textContent = eff.toFixed(3);
+  }
+
+  if (adaptiveEl) {
+    const baseEnter = typeof settings.baseEnter === "number" ? settings.baseEnter : ENGINE_CONFIG.baseEnter;
+    const enterOffset = Number(st.enterOffset || 0);
+    const effectiveEnter = Math.max(
+      ENGINE_CONFIG.adaptive.enterClamp[0],
+      Math.min(ENGINE_CONFIG.adaptive.enterClamp[1], baseEnter + enterOffset)
+    );
+    const frozenUntil = Number(st.frozenUntil || 0);
+    const frozen = Date.now() < frozenUntil;
+    adaptiveEl.textContent =
+      `enter=${effectiveEnter.toFixed(3)}  ` +
+      `offset=${enterOffset.toFixed(3)}  ` +
+      `emaMistake=${Number(st.emaMistake || 0).toFixed(4)}  ` +
+      (frozen ? `FROZEN` : `ACTIVE`);
+  }
+}
+
+// Update heartbeat display: shows "last sweep was X seconds ago"
+function updateHeartbeat() {
+  if (!lastPolicyRunAtEl) return;
+  
+  chrome.storage.local.get(["lastPolicyRunAt"], (data) => {
+    const lastRunAt = data?.lastPolicyRunAt ? Number(data.lastPolicyRunAt) : 0;
+    if (!lastRunAt) {
+      lastPolicyRunAtEl.textContent = "—";
+      return;
+    }
+    
+    const now = Date.now();
+    const elapsedMs = Math.max(0, now - lastRunAt);
+    const elapsedSec = Math.floor(elapsedMs / 1000);
+    
+    if (elapsedSec < 60) {
+      lastPolicyRunAtEl.textContent = `${elapsedSec}s ago`;
+    } else if (elapsedSec < 3600) {
+      const minutes = Math.floor(elapsedSec / 60);
+      lastPolicyRunAtEl.textContent = `${minutes}m ago`;
+    } else {
+      const hours = Math.floor(elapsedSec / 3600);
+      lastPolicyRunAtEl.textContent = `${hours}h ago`;
+    }
+  });
+}
+
 async function refreshLogsFromStorage() {
-  const data = await chrome.storage.local.get([LOG_KEY, TRACE_KEY, SETTINGS_KEY]);
+  const data = await chrome.storage.local.get([LOG_KEY, TRACE_KEY, SETTINGS_KEY, TELEMETRY_KEY]);
   applyLogs(data[LOG_KEY] || []);
   renderTrace(data[TRACE_KEY] || []);
 
@@ -321,9 +410,14 @@ async function refreshLogsFromStorage() {
   }
 
   if (emaEl) {
-    const ema = data?.[SETTINGS_KEY]?.telemetry?.emaMistake;
-    emaEl.textContent = (typeof ema === "number") ? String(ema) : "-";
+    const ema = data?.[TELEMETRY_KEY]?.emaMistake;
+    emaEl.textContent = (typeof ema === "number") ? ema.toFixed(4) : "-";
   }
+
+  await refreshAdaptivePanel();
+  
+  // Update heartbeat display
+  updateHeartbeat();
 }
 
 // Render trace list (bounded recent)
@@ -345,11 +439,15 @@ function renderTrace(traces) {
 
     const body = document.createElement("div");
     body.className = "m";
-    body.textContent =
+    let line =
       `S=${t.S} enter=${t.enter} ev=${t.evidenceTotal} ` +
       `budget=${Math.floor((t.budgetRemaining || 0)/1000)}s ` +
       `cooldown=${Math.floor((t.cooldownRemaining || 0)/1000)}s ` +
       `action=${t.action}${t.actionReason ? `(${t.actionReason})` : ""}`;
+    if (t.adaptive) {
+      line += ` adaptive=${JSON.stringify(t.adaptive)}`;
+    }
+    body.textContent = line;
 
     row.appendChild(header);
     row.appendChild(body);
@@ -397,6 +495,11 @@ chrome.storage.onChanged.addListener((changes, area) => {
     if (traceRefreshTimer) clearTimeout(traceRefreshTimer);
     traceRefreshTimer = setTimeout(() => renderTrace(next), UI_DEBOUNCE_MS);
   }
+
+  if (changes[TELEMETRY_KEY] || changes[SETTINGS_KEY]) {
+    // simply refresh whole UI to update ema/adaptive displays
+    refreshLogsFromStorage().catch(() => {});
+  }
 });
 
 // Wire up (if these elements exist)
@@ -404,18 +507,28 @@ refreshBtn?.addEventListener("click", refreshLogsFromStorage);
 exportBtn?.addEventListener("click", exportLogs);
 clearBtn?.addEventListener("click", clearLogs);
 logLevelEl?.addEventListener("change", onLogLevelChange);
+adaptiveModeEl?.addEventListener("change", async () => {
+  const mode = adaptiveModeEl.value;
+  if (mode !== "OFF" && mode !== "SAFE") return;
+  const data = await chrome.storage.local.get([SETTINGS_KEY]);
+  const cur = data[SETTINGS_KEY] || {};
+  await chrome.storage.local.set({ [SETTINGS_KEY]: { ...cur, adaptiveMode: mode } });
+});
 
 resetLearningBtn?.addEventListener("click", async () => {
-  const data = await chrome.storage.local.get([SETTINGS_KEY]);
-  const s = data[SETTINGS_KEY] || {};
-  await chrome.storage.local.set({
-    [SETTINGS_KEY]: {
-      ...s,
-      telemetry: { ...(s.telemetry || {}), emaMistake: 0.02, lastUpdatedAt: Date.now() }
-    }
-  });
+  // reset telemetry state via helper so we get trace logging
+  await telemetry.resetTelemetry();
+  // reset adaptive state inside telemetry
+  const tel = await chrome.storage.local.get([TELEMETRY_KEY]);
+  const tcur = tel[TELEMETRY_KEY] || {};
+  await chrome.storage.local.set({ [TELEMETRY_KEY]: { ...tcur, adaptiveState: { emaMistake: 0.02, enterOffset: 0, frozenUntil: 0, lastTuneAt: 0, lastTripAt: 0 } } });
   await refreshLogsFromStorage();
 });
 
 // Initial load
 refreshLogsFromStorage().catch(() => {});
+
+// Periodically update heartbeat (every 1 second) to show "X seconds ago" dynamically
+setInterval(() => {
+  updateHeartbeat();
+}, 1000);
