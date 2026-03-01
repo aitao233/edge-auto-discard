@@ -75,3 +75,13 @@ export async function clearTrace() {
   if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
   await chrome.storage.local.set({ [TRACE_KEY]: [] });
 }
+
+// helper object with a gentle API for callers that want to conditionally log
+export const traceLog = Object.freeze({
+  maybe(trace, params = ENGINE) {
+    if (shouldWriteTrace(trace, params)) pushTrace(trace);
+  },
+  push: pushTrace,
+  flush,
+  clear: clearTrace,
+});
